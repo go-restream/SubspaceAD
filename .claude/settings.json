@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python -m py_compile main.py)",
+      "Bash(ls -la /Users/yyc/Documents/DevOps/SubspaceAD/*.py)"
+    ]
+  }
+}
