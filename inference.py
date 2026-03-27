@@ -167,12 +167,12 @@ class SubspaceADModel:
         # 可视化
         if return_visualization:
             result["visualization"] = self._create_visualization(
-                pil_img, anomaly_map_norm, is_anomaly, img_score
+                pil_img, anomaly_map_norm, anomaly_map_final, is_anomaly, img_score
             )
         
         return result
     
-    def _create_visualization(self, pil_img, anomaly_map, is_anomaly, score):
+    def _create_visualization(self, pil_img, anomaly_map_norm, anomaly_map_final, is_anomaly, score):
         """创建可视化结果"""
         fig, axes = plt.subplots(1, 3, figsize=(12, 4))
 
@@ -182,19 +182,19 @@ class SubspaceADModel:
         axes[0].axis("off")
 
         # 异常热力图
-        im = axes[1].imshow(anomaly_map, cmap="jet", vmin=0, vmax=1)
+        im = axes[1].imshow(anomaly_map_norm, cmap="jet", vmin=0, vmax=1)
         axes[1].set_title(f"Anomaly Map (Score: {score:.2f})")
         axes[1].axis("off")
         plt.colorbar(im, ax=axes[1])
 
         # 叠加图 + 红线框标识异常区域
         axes[2].imshow(pil_img)
-        axes[2].imshow(anomaly_map, cmap="jet", alpha=0.5, vmin=0, vmax=1)
+        axes[2].imshow(anomaly_map_norm, cmap="jet", alpha=0.5, vmin=0, vmax=1)
 
         # 用红线框出异常区域
         if is_anomaly:
             # 找到异常区域（使用阈值二值化）
-            binary_map = (anomaly_map > 0.3).astype(np.uint8) * 255
+            binary_map = (anomaly_map_norm > 0.3).astype(np.uint8) * 255
 
             # 形态学操作清理噪声
             kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
@@ -204,30 +204,50 @@ class SubspaceADModel:
             # 查找轮廓并画框
             contours, _ = cv2.findContours(binary_map, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
-            # 转换为图片坐标（因为 anomaly_map 可能被 resize 过）
-            h, w = anomaly_map.shape
+            # 转换为图片坐标（因为 anomaly_map_norm 可能被 resize 过）
+            h, w = anomaly_map_norm.shape
             scale_x = pil_img.width / w
             scale_y = pil_img.height / h
 
+            # 过滤小区域并计算面积和异常分数
+            valid_contours = []
+            for contour in contours:
+                area = cv2.contourArea(contour)
+                if area >= 100:
+                    # 计算该区域的异常分数
+                    mask = np.zeros_like(binary_map)
+                    cv2.fillPoly(mask, [contour], 255)
+                    region_scores = anomaly_map_final[mask > 0]
+                    local_score = float(np.max(region_scores))
+                    valid_contours.append((contour, area, local_score))
+
+            # 按面积降序排序，取TOP3
+            valid_contours.sort(key=lambda x: x[1], reverse=True)
+            top3_area = valid_contours[:3]
+
+            # 从面积TOP3中，再按异常分数排序，取TOP1
+            top3_area.sort(key=lambda x: x[2], reverse=True)
+            top_contours = top3_area[:1]
+
             # 输出异常位置信息
             print("\n" + "=" * 50)
-            print("异常区域检测结果")
+            total_count = len(valid_contours)
+            if total_count > 3:
+                print(f"异常区域检测结果（共 {total_count} 个，从面积 TOP 3 中选异常分数最高的 TOP 1）")
+            else:
+                print(f"异常区域检测结果（共 {total_count} 个，标注异常分数最高的 TOP 1）")
             print("=" * 50)
 
             bbox_count = 0
-            for contour in contours:
-                # 过滤掉太小的区域
-                if cv2.contourArea(contour) < 100:
-                    continue
-
+            for contour, area, local_score in top_contours:
                 # 获取边界框
-                x, y, w, h = cv2.boundingRect(contour)
+                x, y, w_box, h_box = cv2.boundingRect(contour)
 
                 # 缩放到原图坐标
                 x1 = int(x * scale_x)
                 y1 = int(y * scale_y)
-                x2 = int((x + w) * scale_x)
-                y2 = int((y + h) * scale_y)
+                x2 = int((x + w_box) * scale_x)
+                y2 = int((y + h_box) * scale_y)
 
                 bbox_count += 1
 
@@ -235,14 +255,41 @@ class SubspaceADModel:
                 print(f"异常区域 #{bbox_count}:")
                 print(f"  - 位置: ({x1}, {y1}) → ({x2}, {y2})")
                 print(f"  - 尺寸: {x2 - x1} × {y2 - y1} 像素")
-                print(f"  - 面积: {cv2.contourArea(contour):.1f}")
+                print(f"  - 面积: {area:.1f}")
+                print(f"  - 异常分数: {local_score:.4f}")
 
                 # 画红色矩形框，线宽 3
                 rect = plt.Rectangle((x1, y1), x2 - x1, y2 - y1,
                                    fill=False, edgecolor="red", linewidth=3)
                 axes[2].add_patch(rect)
 
-            print(f"共检测到 {bbox_count} 个异常区域")
+                # 添加序号标签文字
+                label_text = f"#{bbox_count}"
+                # 计算标签位置（优先放在框的右下角外部）
+                img_h = pil_img.height
+                label_x = x2 + 2  # 框的右侧
+                label_y = min(y2 + 2, img_h - 1)  # 框的下侧
+
+                # 如果右侧超出图片宽度，则放在左上角外部
+                if label_x > pil_img.width - 15:
+                    label_x = max(x1 - 15, 0)
+                    label_y = max(y1 - 8, 0)
+                    va = "bottom"
+                else:
+                    va = "top"
+
+                # 绘制文字（小尺寸，简洁样式）
+                axes[2].text(label_x, label_y, label_text,
+                           color="yellow", fontsize=7, fontweight="bold",
+                           bbox=dict(boxstyle="square,pad=0.5",
+                                   facecolor="red",
+                                   edgecolor="none",
+                                   alpha=0),
+                           verticalalignment=va)
+
+            print(f"共标注 {bbox_count} 个异常区域（面积 TOP 3 中异常分数最高的区域）")
+            if total_count > 1:
+                print(f"另有 {total_count - 1} 个异常区域未显示")
             print("=" * 50 + "\n")
 
         status = "ANOMALY" if is_anomaly else "NORMAL"
